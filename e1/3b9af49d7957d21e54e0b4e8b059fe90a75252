@@ -1,0 +1,27 @@
+watcher.js
+  s_eece807b704c3a::t_4648665faa06fe 1-67
+README.md
+  s_eece807b704c3a::t_be62da1432e103 15-18,22-26,28
+package.json
+  s_eece807b704c3a::t_d6564dbe2a949a 5
+extension.js
+  s_eece807b704c3a::t_4bd6b260e546b7 4-5,9-12,18,29,32-35,38,40,43,47-57,59-60,63-70,72-88,93-98,100-111,153,156,159-160,163
+patch.js
+  s_eece807b704c3a::t_f4ba5a40590192 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e13b9af49d7957d21e54e0b4e8b059fe90a75252",
+  "prompts": {},
+  "sessions": {
+    "s_eece807b704c3a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "511ba333-3172-4079-88ef-2145fadb2ad5",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <teolin@gmail.com>"
+    }
+  }
+}
