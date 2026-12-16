@@ -1,27 +1,21 @@
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-
-const START_MARKER = '<!-- explorer-font:start -->';
-const END_MARKER = '<!-- explorer-font:end -->';
-const BLOCK_PATTERN = new RegExp(`\\s*${START_MARKER}[\\s\\S]*?${END_MARKER}`, 'g');
-
-function findWorkbenchFile() {
-  const candidates = ['electron-browser', 'electron-sandbox'].map((folder) =>
-    path.join(vscode.env.appRoot, 'out', 'vs', 'code', folder, 'workbench', 'workbench.html'),
-  );
-  return candidates.find((candidate) => fs.existsSync(candidate));
-}
+const { spawn } = require('child_process');
+const { findWorkbenchFile, isUpToDate } = require('./patch');
 
 const UNSAFE_FONT = /[<>{};\\]/;
 const DEFAULT_FAMILY = 'Lekton, Monaco, Menlo, monospace';
+const REMOVED_KEY = 'explorerFont.removed';
+const INTRODUCED_KEY = 'explorerFont.introduced';
+
+let extensionContext;
 
 function isSafeFamily(family) {
   return typeof family === 'string' && family.trim() !== '' && !UNSAFE_FONT.test(family);
 }
 
-function buildStyleBlock() {
+function buildCss() {
   const configuration = vscode.workspace.getConfiguration('explorerFont');
   let family = configuration.get('family');
   if (!isSafeFamily(family)) {
@@ -32,79 +26,89 @@ function buildStyleBlock() {
   }
   const size = Math.floor(Number(configuration.get('size')));
   const sizeRule = size > 0 && size < 100 ? ` font-size: ${size}px !important;` : '';
-  const css = `.explorer-folders-view .monaco-list-row { font-family: ${family} !important;${sizeRule} }`;
-  return `\n\t\t${START_MARKER}<style>${css}</style>${END_MARKER}`;
+  return `.explorer-folders-view .monaco-list-row { font-family: ${family} !important;${sizeRule} }`;
 }
 
-function readWorkbench() {
-  const workbenchFile = findWorkbenchFile();
-  if (!workbenchFile) {
-    vscode.window.showErrorMessage('Explorer Font: cannot find the VSCode workbench file.');
-    return undefined;
-  }
-  return { workbenchFile, html: fs.readFileSync(workbenchFile, 'utf8') };
+function storageFile(name) {
+  const folder = extensionContext.globalStorageUri.fsPath;
+  fs.mkdirSync(folder, { recursive: true });
+  return path.join(folder, name);
 }
 
-// VSCode shows "installation appears to be corrupt" when this checksum does not match the file.
-function updateChecksum(workbenchFile, html) {
-  const productFile = path.join(vscode.env.appRoot, 'product.json');
-  const checksumKey = path.relative(path.join(vscode.env.appRoot, 'out'), workbenchFile).split(path.sep).join('/');
-  const checksum = crypto.createHash('sha256').update(html, 'utf8').digest('base64').replace(/=+$/, '');
-  const product = fs.readFileSync(productFile, 'utf8');
-  const keyPattern = new RegExp(`("${checksumKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:\\s*")[^"]*(")`);
-  if (!keyPattern.test(product)) return;
-  const updated = product.replace(keyPattern, `$1${checksum}$2`);
-  if (updated !== product) fs.writeFileSync(productFile, updated, 'utf8');
-}
-
-function writeWorkbench(workbenchFile, html) {
+function isAlive(pid) {
   try {
-    fs.writeFileSync(workbenchFile, html, 'utf8');
-    updateChecksum(workbenchFile, html);
+    process.kill(pid, 0);
     return true;
   } catch (error) {
-    vscode.window.showErrorMessage(`Explorer Font: cannot write ${workbenchFile}: ${error.message}`);
+    return error.code === 'EPERM';
+  }
+}
+
+// The extension host is a child of the VSCode main process, so process.ppid is the process to outlive.
+function ensureWatcher() {
+  const lockFile = storageFile('watcher.json');
+  try {
+    const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (lock.mainPid === process.ppid && isAlive(lock.watcherPid)) return;
+  } catch {}
+  const watcher = spawn(
+    process.execPath,
+    [path.join(__dirname, 'watcher.js'), String(process.ppid), storageFile('job.json'), storageFile('watcher.log'), lockFile],
+    { detached: true, stdio: 'ignore', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } },
+  );
+  watcher.unref();
+  fs.writeFileSync(lockFile, JSON.stringify({ mainPid: process.ppid, watcherPid: watcher.pid }));
+}
+
+// Returns true when the change waits for VSCode to quit, false when the file already has it.
+function schedule(css) {
+  const appRoot = vscode.env.appRoot;
+  if (!findWorkbenchFile(appRoot)) throw new Error('cannot find the VSCode workbench file.');
+  const jobFile = storageFile('job.json');
+  if (isUpToDate(appRoot, css)) {
+    fs.rmSync(jobFile, { force: true });
     return false;
   }
+  fs.writeFileSync(jobFile, JSON.stringify({ appRoot, css }));
+  ensureWatcher();
+  return true;
 }
 
-// VSCode reads the file checksums once, when the app starts. Reloading a window does not read them again,
-// so until the whole app is quit and reopened it can wrongly report "installation appears to be corrupt".
-async function offerRestart(message) {
-  const choice = await vscode.window.showInformationMessage(
-    `${message} Quit and reopen VSCode completely. Until you do, VSCode may say its installation is corrupt. ` +
-      'It is not: Explorer Font changed one VSCode file and VSCode still expects the old version of it.',
-    'Quit VSCode',
-    'Reload Window',
-  );
+async function offerQuit(message) {
+  const choice = await vscode.window.showInformationMessage(message, 'Quit VSCode');
   if (choice === 'Quit VSCode') vscode.commands.executeCommand('workbench.action.quit');
-  else if (choice === 'Reload Window') vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
-async function apply() {
-  const workbench = readWorkbench();
-  if (!workbench) return;
-  const cleanHtml = workbench.html.replace(BLOCK_PATTERN, '');
-  const patchedHtml = cleanHtml.replace('</head>', `${buildStyleBlock()}\n\t</head>`);
-  if (patchedHtml === workbench.html) {
-    updateChecksum(workbench.workbenchFile, patchedHtml);
-    return;
-  }
-  if (writeWorkbench(workbench.workbenchFile, patchedHtml)) {
-    await offerRestart('Explorer Font: applied.');
+async function applyOnRequest() {
+  await extensionContext.globalState.update(REMOVED_KEY, false);
+  try {
+    if (schedule(buildCss())) await offerQuit('Explorer Font: the font shows after you quit and reopen VSCode.');
+    else vscode.window.showInformationMessage('Explorer Font: the font is already in place.');
+  } catch (error) {
+    vscode.window.showErrorMessage(`Explorer Font: ${error.message}`);
   }
 }
 
 async function remove() {
-  const workbench = readWorkbench();
-  if (!workbench) return;
-  const cleanHtml = workbench.html.replace(BLOCK_PATTERN, '');
-  if (cleanHtml === workbench.html) {
-    vscode.window.showInformationMessage('Explorer Font: nothing to remove.');
-    return;
+  await extensionContext.globalState.update(REMOVED_KEY, true);
+  try {
+    if (schedule(null)) await offerQuit('Explorer Font: the normal font comes back after you quit and reopen VSCode.');
+    else vscode.window.showInformationMessage('Explorer Font: nothing to remove.');
+  } catch (error) {
+    vscode.window.showErrorMessage(`Explorer Font: ${error.message}`);
   }
-  if (writeWorkbench(workbench.workbenchFile, cleanHtml)) {
-    await offerRestart('Explorer Font: removed.');
+}
+
+// After a VSCode update the font rule is gone; it is put back without a message.
+async function restoreSilently() {
+  if (extensionContext.globalState.get(REMOVED_KEY)) return;
+  try {
+    const scheduled = schedule(buildCss());
+    if (extensionContext.globalState.get(INTRODUCED_KEY)) return;
+    await extensionContext.globalState.update(INTRODUCED_KEY, true);
+    if (scheduled) await offerQuit('Explorer Font: the font shows after you quit and reopen VSCode.');
+  } catch (error) {
+    console.error(`Explorer Font: ${error.message}`);
   }
 }
 
@@ -146,16 +150,17 @@ async function pickFont() {
 }
 
 function activate(context) {
+  extensionContext = context;
   context.subscriptions.push(
     vscode.commands.registerCommand('explorerFont.pick', pickFont),
-    vscode.commands.registerCommand('explorerFont.apply', apply),
+    vscode.commands.registerCommand('explorerFont.apply', applyOnRequest),
     vscode.commands.registerCommand('explorerFont.remove', remove),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration('explorerFont')) apply();
+      // Every window gets this event; only the window in front shows the message.
+      if (event.affectsConfiguration('explorerFont') && vscode.window.state.focused) applyOnRequest();
     }),
   );
-  // A VSCode update replaces the workbench file, so the patch must be put back.
-  apply();
+  restoreSilently();
 }
 
 function deactivate() {}
